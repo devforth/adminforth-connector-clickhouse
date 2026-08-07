@@ -635,6 +635,13 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     async createRecordOriginalValues({ resource, record }: { resource: AdminForthResource, record: any }): Promise<string> {
       const tableName = resource.table;
       const columns = Object.keys(record);
+
+      const knownColumns = new Set(resource.dataSourceColumns.map((col: AdminForthResourceColumn) => col.name));
+      const unknownColumn = columns.find((colName) => !knownColumns.has(colName));
+      if (unknownColumn) {
+          throw new Error(`Invalid column name: ${unknownColumn}`);
+      }
+
       await this.client.insert({
         database: this.dbName,
         table: tableName,
