@@ -8,6 +8,8 @@ import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
 
 dayjs.extend(utc);
 
+const PLACEHOLDER_RE = /\$\?/g;
+
 class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
   
   dbName: string = '';
@@ -458,11 +460,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         }
       }
       const params = this.whereParams(resource, filters);
-      const where = Object.keys(params).reduce((w, paramKey) => {
-        // remove first char of string (will be "f" or "p") to leave only index
-        const keyIndex = paramKey.substring(1);
-        return w.replace('$?', keyIndex);
-      }, `WHERE ${this.getFilterString(resource, filters)}`);
+      // remove first char of key (will be "f" or "p") to leave only index
+      const keyIndexes = Object.keys(params).map((paramKey) => paramKey.substring(1));
+      // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
+      let paramIndex = 0;
+      const where = `WHERE ${this.getFilterString(resource, filters)}`
+        .replace(PLACEHOLDER_RE, () => keyIndexes[paramIndex++]);
 
       return { where, params };
     }
