@@ -1,20 +1,28 @@
-import { IAdminForthDataSourceConnector, IAdminForthSingleFilter, IAdminForthAndOrFilter, AdminForthResource, AdminForthResourceColumn, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthBaseConnector } from 'adminforth';
+import { IAdminForthDataSourceConnector, IAdminForthAndOrFilter, AdminForthResource, AdminForthResourceColumn, IAggregationRule, IGroupByRule, IGroupByDateTrunc, IGroupByField, AdminForthBaseConnector, compileSqlFilter, type SqlDialect } from 'adminforth';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc.js';
 import { createClient } from '@clickhouse/client'
 
-import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections } from 'adminforth';
+import { AdminForthDataTypes, AdminForthSortDirections } from 'adminforth';
 import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
 
 dayjs.extend(utc);
 
-const PLACEHOLDER_RE = /\$\?/g;
+const quoteIdentifier = (name: string) => `\`${name.replace(/[\\`]/g, '\\$&')}\``;
+
+const JSON_ITEM_TYPES: { [itemType: string]: string } = {
+  [AdminForthDataTypes.INTEGER]: 'Int64',
+  [AdminForthDataTypes.FLOAT]: 'Float64',
+  [AdminForthDataTypes.BOOLEAN]: 'Bool',
+};
 
 class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
   
   dbName: string = '';
   url: string = '';
   client: any;
+
+  filterCapabilities = { contract: 1 as const, insecureRawSQL: true, rightField: true, arrayMembership: true };
   
   async setupClient(url: string): Promise<void> {
     this.dbName = new URL(url).pathname.replace('/', '');
@@ -30,6 +38,10 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         // and HTTP headers were already sent to the client.
         // See https://clickhouse.com/docs/en/interfaces/http/#response-buffering
         wait_end_of_query: 1,
+
+        // A filter or sort on `price` must see the column, not a select alias of the same name such as
+        // `toString(price) AS price` in getData, `COUNT(*) as count` in getCount or an aggregate alias.
+        prefer_column_name_to_alias: 1,
       },
       // log:{
       //   level: ClickHouseLogLevel.TRACE,
@@ -173,6 +185,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         if ((field._underlineType as string).startsWith('Int') || (field._underlineType as string).startsWith('UInt')) {
           return dayjs.unix(+value).toISOString();
         } else if ((field._underlineType as string).startsWith('DateTime') 
+            || (field._underlineType as string).startsWith('Nullable(DateTime')
             || (field._underlineType as string).startsWith('String') 
             || (field._underlineType as string).startsWith('FixedString')
             || (field._underlineType as string).startsWith('Nullable(String)')
@@ -199,7 +212,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           } catch (e) {
               return {'error': `Failed to parse JSON: ${(e as any).message}`}
           }
-        } else {
+        } else if (!this.isArrayType(field._underlineType as string)) {
           afLogger.warn(`AdminForth: JSON field is not a string but ${field._underlineType}, this is not supported yet`);
         }
       }
@@ -215,6 +228,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           // value is iso string now, convert to unix timestamp
           return dayjs(value).unix();
         } else if ((field._underlineType as string).startsWith('DateTime') 
+          || (field._underlineType as string).startsWith('Nullable(DateTime')
           || (field._underlineType as string).startsWith('String') 
           || (field._underlineType as string).startsWith('FixedString')
           || (field._underlineType as string).startsWith('Nullable(String)')
@@ -231,8 +245,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
             || (field._underlineType as string).startsWith('FixedString') 
             || (field._underlineType as string).startsWith('Nullable(String)')
             || (field._underlineType as string).startsWith('Nullable(FixedString)')) {
-          return JSON.stringify(value);
-        } else {
+          return value === null && this.isNullableType(field._underlineType as string) ? null : JSON.stringify(value);
+        } else if (!this.isArrayType(field._underlineType as string)) {
           afLogger.warn(`AdminForth: JSON field is not a string/text but ${field._underlineType}, this is not supported yet`);
         }
       }
@@ -240,30 +254,13 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       return value;
     }
 
-    OperatorsMap = {
-      [AdminForthFilterOperators.EQ]: '=',
-      [AdminForthFilterOperators.NE]: '!=',
-      [AdminForthFilterOperators.GT]: '>',
-      [AdminForthFilterOperators.LT]: '<',
-      [AdminForthFilterOperators.GTE]: '>=',
-      [AdminForthFilterOperators.LTE]: '<=',
-      [AdminForthFilterOperators.LIKE]: 'LIKE',
-      [AdminForthFilterOperators.ILIKE]: 'ILIKE',
-      [AdminForthFilterOperators.IN]: 'IN',
-      [AdminForthFilterOperators.NIN]: 'NOT IN',
-      [AdminForthFilterOperators.AND]: 'AND',
-      [AdminForthFilterOperators.OR]: 'OR',
-      [AdminForthFilterOperators.IS_EMPTY]: 'IS NULL',
-      [AdminForthFilterOperators.IS_NOT_EMPTY]: 'IS NOT NULL',
-    };
-
     SortDirectionsMap = {
       [AdminForthSortDirections.asc]: 'ASC',
       [AdminForthSortDirections.desc]: 'DESC',
     };
 
     isArrayType(underlineType: string): boolean {
-      return underlineType.startsWith('Array(') || underlineType.startsWith('Nullable(Array(');
+      return underlineType.startsWith('Array(');
     }
 
     isNullableType(underlineType: string): boolean {
@@ -271,202 +268,60 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     }
 
     isStringLikeType(underlineType: string): boolean {
-      return underlineType.startsWith('String')
-        || underlineType.startsWith('FixedString')
-        || underlineType.startsWith('Nullable(String)')
-        || underlineType.startsWith('Nullable(FixedString)');
-    }
-  
-    getFilterString(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): string {
-      if ((filter as IAdminForthSingleFilter).field) {
-        // Field-to-field comparison support
-        if ((filter as IAdminForthSingleFilter).rightField) {
-          const left = (filter as IAdminForthSingleFilter).field;
-          const right = (filter as IAdminForthSingleFilter).rightField;
-          const operator = this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap];
-          return `${left} ${operator} ${right}`;
-        }
-        // filter is a Single filter
-        let field = (filter as IAdminForthSingleFilter).field;
-        const column = resource.dataSourceColumns.find((col) => col.name == field);
-        let placeholder = `{f$?:${(column as any)?._underlineType}}`;
-        let operator = this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap];
-
-        // Handle IS_EMPTY and IS_NOT_EMPTY operators
-        if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
-          return `${field} ${operator}`;
-        }
-
-        if ((filter.operator == AdminForthFilterOperators.LIKE || filter.operator == AdminForthFilterOperators.ILIKE)
-            && (column as any)?.isArray?.enabled) {
-          placeholder = '{f$?:String}';
-
-          if (this.isArrayType((column as any)?._underlineType)) {
-            const arrayField = this.isNullableType((column as any)?._underlineType) ? `assumeNotNull(${field})` : field;
-            const arrayMatch = `arrayExists(item -> toString(item) ${operator} ${placeholder}, ${arrayField})`;
-            return this.isNullableType((column as any)?._underlineType)
-              ? `${field} IS NOT NULL AND ${arrayMatch}`
-              : arrayMatch;
-          }
-
-          if (this.isStringLikeType((column as any)?._underlineType)) {
-            return `${field} ${operator} ${placeholder}`;
-          }
-        }
-
-        if ((filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN)
-            && (column as any)?.isArray?.enabled
-            && this.isArrayType((column as any)?._underlineType)) {
-          const itemType = (column as any)?._underlineType
-            .replace(/^Nullable\(/, '')
-            .match(/^Array\((.*)\)$/)?.[1];
-
-          if (!itemType) {
-            throw new Error(`Unable to determine item type for array field '${(column as any)?.name}' with type '${(column as any)?._underlineType}'`);
-          }
-
-          placeholder = `{f$?:Array(${itemType})}`;
-          const arrayField = this.isNullableType((column as any)?._underlineType) ? `assumeNotNull(${field})` : field;
-          const hasAnyExpression = `hasAny(${arrayField}, ${placeholder})`;
-
-          if (filter.operator == AdminForthFilterOperators.NIN) {
-            return this.isNullableType((column as any)?._underlineType)
-              ? `(${field} IS NULL OR NOT ${hasAnyExpression})`
-              : `NOT ${hasAnyExpression}`;
-          }
-
-          return this.isNullableType((column as any)?._underlineType)
-            ? `${field} IS NOT NULL AND ${hasAnyExpression}`
-            : hasAnyExpression;
-        }
-
-        if ((column as any)?._underlineType?.startsWith('Decimal')) {
-          field = `toDecimal64(${field}, 8)`;
-          placeholder = `toDecimal64({f$?:String}, 8)`;
-        }
-
-        if ((filter.operator == AdminForthFilterOperators.LIKE || filter.operator == AdminForthFilterOperators.ILIKE) && (column as any)?._underlineType == 'UUID') {
-          placeholder = '{f$?:String}';
-          field = `toString(${field})`;
-        }
-        if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
-          placeholder = `(${((filter as IAdminForthSingleFilter).value as any[]).map((_,  j) => `{p$?:${(column as any)?._underlineType}}`).join(', ')})`;
-        } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
-          operator = 'IS';
-          placeholder = 'NULL';
-        } else if (filter.operator == AdminForthFilterOperators.NE) {
-          if (filter.value === null) {
-            operator = 'IS NOT';
-            placeholder = 'NULL';
-          } else {
-            // for not equal, we need to add a null check
-            // because nullish field will not match != value
-            placeholder = `${placeholder} OR ${field} IS NULL)`;
-            field = `(${field}`;
-          }
-        }
-
-        return `${field} ${operator} ${placeholder}`;
-      }
-
-      // filter is a single insecure raw sql
-      if ((filter as IAdminForthSingleFilter).insecureRawSQL) {
-        return (filter as IAdminForthSingleFilter).insecureRawSQL as string;
-      }
-
-      // filter is a AndOr filter
-      return (filter as IAdminForthAndOrFilter).subFilters.map((f) => {
-        if ((f as IAdminForthSingleFilter).field || (f as IAdminForthSingleFilter).insecureRawSQL) {
-          // subFilter is a Single filter
-          return this.getFilterString(resource, f);
-        }
-
-        // subFilter is a AndOr filter - add parentheses
-        return `(${this.getFilterString(resource, f)})`;
-      }).join(` ${this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap]} `);
-    }
-    
-    getFilterParams(resource: AdminForthResource, filter: IAdminForthSingleFilter | IAdminForthAndOrFilter): any[] {
-      if ((filter as IAdminForthSingleFilter).field) {
-        if ((filter as IAdminForthSingleFilter).rightField) {
-          // No params for field-to-field comparisons
-          return [];
-        }
-        // filter is a Single filter
-        const column = resource.dataSourceColumns.find((col) => col.name == (filter as IAdminForthSingleFilter).field);
-        
-        // Handle IS_EMPTY and IS_NOT_EMPTY operators - no params needed
-        if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
-          return [];
-        } else if (filter.operator == AdminForthFilterOperators.LIKE || filter.operator == AdminForthFilterOperators.ILIKE) {
-          return [{ 'f': `%${filter.value}%` }];
-        } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
-          if (column?.isArray?.enabled && this.isArrayType((column as any)?._underlineType)) {
-            return [{ 'f': filter.value }];
-          }
-          return [{ 'p': filter.value }];
-        } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
-          // there is no param for IS NULL filter
-          return [];
-        } else if (filter.operator == AdminForthFilterOperators.NE && filter.value === null) {
-          // there is no param for IS NOT NULL filter
-          return [];
-        } else {
-          return [{ 'f': (filter as IAdminForthSingleFilter).value }];
-        }
-      }
-
-      // filter is a Single insecure raw sql
-      if ((filter as IAdminForthSingleFilter).insecureRawSQL) {
-        return [];
-      }
-
-      // filter is a AndOrFilter
-      // flatMap, not reduce with concat: concat copies the whole accumulator per subfilter, quadratic for an OR of many ids
-      return (filter as IAdminForthAndOrFilter).subFilters.flatMap((f) => this.getFilterParams(resource, f));
+      return /^(LowCardinality\()?(Nullable\()?(String|FixedString)\b/.test(underlineType);
     }
 
-    whereParams(resource: AdminForthResource, filters: IAdminForthAndOrFilter): any {
-      if (filters.subFilters.length === 0) {
-        return {};
+    // A value typed as the column's Decimal(P, S) would be cut to S digits. Decimal(76, ...) keeps the column's integer
+    // digits (at least 38) and gives the rest to decimals, so comparing it with the column can't overflow.
+    valueType(column: AdminForthResourceColumn): string {
+      return this.widenDecimal(column._underlineType!);
+    }
+
+    widenDecimal(type: string): string {
+      const decimal = type.match(/^(?:Nullable\()?Decimal\((\d+), *(\d+)\)\)?$/);
+      if (!decimal) {
+        return type;
       }
-      const paramsArray = this.getFilterParams(resource, filters);
-      const params = paramsArray.reduce((acc, param, paramIndex) => {
-        if (param.f !== undefined) {
-          acc[`f${paramIndex}`] = param.f;
-        }
-        else if (param.p !== undefined) {
-          param.p.forEach((paramValue: any, paramValueIndex: number) => acc[`p${paramIndex}_${paramValueIndex}`] = paramValue);
-        }
+      const [precision, scale] = [+decimal[1], +decimal[2]];
+      return `Decimal(76, ${Math.max(scale, 76 - Math.max(precision - scale, 38))})`;
+    }
 
-        return acc;
-      }, {});
+    arrayItemType(column: AdminForthResourceColumn): string {
+      return column._underlineType!.match(/^Array\((.*)\)$/)?.[1] ?? JSON_ITEM_TYPES[column.isArray!.itemType] ?? 'String';
+    }
 
-      return params;
-  }
-
-    whereClause(
-      resource: AdminForthResource,
-      filters: IAdminForthAndOrFilter
-    ): {
-      where: string,
-      params: any,
-    } {
-      if (filters.subFilters.length === 0) {
-        return {
-          where: '',
-          params: {},
-        }
+    // ClickHouse has no ESCAPE clause, LIKE always escapes with a backslash
+    likeExpression(operator: string, field: string, pattern: string, column: AdminForthResourceColumn): string {
+      if (this.isArrayType(column._underlineType!)) {
+        return `arrayExists(item -> toString(item) ${operator} ${pattern}, ${field})`;
       }
-      const params = this.whereParams(resource, filters);
-      // remove first char of key (will be "f" or "p") to leave only index
-      const keyIndexes = Object.keys(params).map((paramKey) => paramKey.substring(1));
-      // one pass: a replace per value rescans the whole SQL, quadratic for a large IN list
-      let paramIndex = 0;
-      const where = `WHERE ${this.getFilterString(resource, filters)}`
-        .replace(PLACEHOLDER_RE, () => keyIndexes[paramIndex++]);
+      return `${this.isStringLikeType(column._underlineType!) ? field : `toString(${field})`} ${operator} ${pattern}`;
+    }
 
-      return { where, params };
+    dialect: SqlDialect = {
+      placeholder: (index, column, role) => `{p${index}:${
+        role === 'pattern' ? 'String' : role === 'item' ? this.widenDecimal(this.arrayItemType(column)) : this.valueType(column)
+      }}`,
+      quoteIdentifier,
+      like: (field, pattern, column) => this.likeExpression('LIKE', field, pattern, column),
+      ilike: (field, pattern, column) => this.likeExpression('ILIKE', field, pattern, column),
+      containsAny: (field, items, column) => {
+        // JSONExtract of a Nullable(String) would return Nullable(Array(...)), which ClickHouse rejects
+        const array = this.isArrayType(column._underlineType!)
+          ? field
+          : `JSONExtract(ifNull(${field}, ''), 'Array(Nullable(${this.arrayItemType(column)}))')`;
+        // hasAny matches a NULL item with the type's default ('', 0, false); arrays without Nullable items stay bare so skip indexes still apply
+        const withoutNulls = array === field && !this.arrayItemType(column).includes('Nullable(') ? array : `arrayFilter(item -> item IS NOT NULL, ${array})`;
+        return `hasAny(${withoutNulls}, [${items.join(', ')}])`;
+      },
+    };
+
+    whereClause(resource: AdminForthResource, filters: IAdminForthAndOrFilter): { where: string, params: Record<string, any> } {
+      const { sql, params } = compileSqlFilter(filters, resource, this.dialect);
+      return {
+        where: `WHERE ${sql}`,
+        params: Object.fromEntries(params.map((value, index) => [`p${index}`, value])),
+      };
     }
 
     async getAggregateWithOriginalTypes({ resource, filters, aggregations, groupBy }: {
@@ -488,7 +343,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         const g = groupByRule as IGroupByDateTrunc;
         const tz = g.timezone ?? 'UTC';
 
-        const field = `toTimeZone(${g.field}, '${tz}')`;
+        const field = `toTimeZone(${quoteIdentifier(g.field)}, '${tz}')`;
 
         switch (g.truncation) {
           case 'day': groupExpr = `toDate(toStartOfDay(${field}))`; break;
@@ -498,7 +353,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         }
       } else {
         const g = groupByRule as IGroupByField;
-        groupExpr = `${g.field}`;
+        groupExpr = quoteIdentifier(g.field);
       }
         groupExprs.push(groupExpr);
         selectParts.push(`${groupExpr} AS \`${this.getGroupByResultAlias(groupByRule, index, groupByRules.length)}\``);
@@ -507,12 +362,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       for (const [alias, rule] of Object.entries(aggregations)) {
         switch (rule.operation) {
           case 'count': selectParts.push(`count() AS \`${alias}\``); break;
-          case 'count_distinct': selectParts.push(`uniqExact(${rule.field}) AS \`${alias}\``); break;
-          case 'sum': selectParts.push(`sum(${rule.field}) AS \`${alias}\``); break;
-          case 'avg': selectParts.push(`avg(${rule.field}) AS \`${alias}\``); break;
-          case 'min': selectParts.push(`min(${rule.field}) AS \`${alias}\``); break;
-          case 'max': selectParts.push(`max(${rule.field}) AS \`${alias}\``); break;
-          case 'median': selectParts.push(`quantile(0.5)(${rule.field}) AS \`${alias}\``); break;
+          case 'count_distinct': selectParts.push(`uniqExact(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
+          case 'sum': selectParts.push(`sum(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
+          case 'avg': selectParts.push(`avg(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
+          case 'min': selectParts.push(`min(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
+          case 'max': selectParts.push(`max(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
+          case 'median': selectParts.push(`quantile(0.5)(${quoteIdentifier(rule.field!)}) AS \`${alias}\``); break;
         }
       }
 
@@ -549,9 +404,9 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const selectedColumns = (columns ?? resource.dataSourceColumns).map((col) => {
         // for decimal cast to string
         if (col.type == AdminForthDataTypes.DECIMAL) {
-          return `toString(${col.name}) as ${col.name}`
+          return `toString(${quoteIdentifier(col.name)}) as ${quoteIdentifier(col.name)}`
         }
-        return col.name;
+        return quoteIdentifier(col.name);
       }).join(', ');
       const tableName = resource.table;
 
@@ -561,7 +416,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         throw new Error(`Invalid sort field: ${sort.find(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))?.field}`);
       }
 
-      const orderBy = sort.length ? `ORDER BY ${sort.map((s) => `${s.field} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
+      const orderBy = sort.length ? `ORDER BY ${sort.map((s) => `${quoteIdentifier(s.field)} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
       
 
       const q = `SELECT ${selectedColumns} FROM ${tableName} ${where} ${orderBy} LIMIT {limit:Int} OFFSET {offset:Int}`;
@@ -622,7 +477,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const result: any = {};
       await Promise.all(columns.map(async (col) => {
         const stmt = await this.client.query({
-          query: `SELECT MIN(${col.name}) as min, MAX(${col.name}) as max FROM ${tableName}`,
+          query: `SELECT MIN(${quoteIdentifier(col.name)}) as min, MAX(${quoteIdentifier(col.name)}) as max FROM ${tableName}`,
           format: 'JSONEachRow',
         });
         const rows = await stmt.json();
@@ -656,12 +511,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
       const columnsWithPlaceholders = Object.keys(newValues).map((col) => {
         //@ts-ignore
-        return `${col} = {${col}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
+        return `${quoteIdentifier(col)} = {${col}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
       });
 
       await this.client.command(
         { 
-          query: `ALTER TABLE ${this.dbName}.${resource.table} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${this.getPrimaryKey(resource)} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
+          query: `ALTER TABLE ${this.dbName}.${resource.table} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${quoteIdentifier(this.getPrimaryKey(resource))} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
           query_params: { ...newValues, recordId },
       }
       );
@@ -673,7 +528,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         { 
           query: `ALTER TABLE ${this.dbName}.${resource.table} DELETE WHERE ${
             //@ts-ignore
-            pkColumn.name
+            quoteIdentifier(pkColumn.name)
             //@ts-ignore
           } = {recordId:${pkColumn._underlineType}}`, 
           query_params: { recordId },
@@ -689,7 +544,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
          return 0;
        }
       const paramNames = recordIds.map((_, idx) => `id${idx}`);
-      const conditions = paramNames.map((name) => `${pkColumn.name} = {${name}:${pkColumn._underlineType}}`).join(' OR ');
+      const conditions = paramNames.map((name) => `${quoteIdentifier(pkColumn.name)} = {${name}:${pkColumn._underlineType}}`).join(' OR ');
       const queryParams = paramNames.reduce((acc, name, idx) => {acc[name] = recordIds[idx]; return acc;}, {} as Record<string, any>);
       await this.client.command({
         query: `ALTER TABLE ${this.dbName}.${resource.table} DELETE WHERE ${conditions}`,
