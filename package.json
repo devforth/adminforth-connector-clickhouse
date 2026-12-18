@@ -8,6 +8,10 @@
     "node": ">=22"
   },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-clickhouse/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/devforth/adminforth-connector-clickhouse.git"
+  },
   "publishConfig": {
     "access": "public"
   },
