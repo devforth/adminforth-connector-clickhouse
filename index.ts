@@ -120,7 +120,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           });
           rows = await q.json();
         } catch (e) {
-          afLogger.error(` 🛑Error connecting to datasource URL ${this.url}: ${e}`);
+          afLogger.error(` 🛑Error connecting to ClickHouse data source '${resource.dataSource}': ${e}`);
           //@ts-ignore
           return null;
         }
