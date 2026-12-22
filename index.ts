@@ -186,7 +186,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         if (!value) {
           return null;
         }
-        return dayjs(value).toISOString().split('T')[0];
+        return dayjs.utc(value).format('YYYY-MM-DD');
       } else if (field.type == AdminForthDataTypes.BOOLEAN) {
         return value === null ? null : !!value;
       } else if (field.type == AdminForthDataTypes.JSON) {
