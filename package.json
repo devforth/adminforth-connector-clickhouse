@@ -39,7 +39,6 @@
   },
   "dependencies": {
     "@clickhouse/client": "^1.25.0",
-    "bson": "^7.3.4",
     "dayjs": "^1.11.23"
   },
   "release": {

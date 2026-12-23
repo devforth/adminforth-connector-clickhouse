@@ -488,7 +488,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         const g = groupByRule as IGroupByDateTrunc;
         const tz = g.timezone ?? 'UTC';
 
-        const field = `toTimeZone(${g.field}, '${tz}')`;
+        const field = /\bDate\b/.test(resource.dataSourceColumns.find((c) => c.name === g.field)?._underlineType as string) ? g.field : `toTimeZone(${g.field}, '${tz}')`;
 
         switch (g.truncation) {
           case 'day': groupExpr = `toDate(toStartOfDay(${field}))`; break;
@@ -506,8 +506,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
 
       for (const [alias, rule] of Object.entries(aggregations)) {
         switch (rule.operation) {
-          case 'count': selectParts.push(`count() AS \`${alias}\``); break;
-          case 'count_distinct': selectParts.push(`uniqExact(${rule.field}) AS \`${alias}\``); break;
+          case 'count': selectParts.push(`toFloat64(count()) AS \`${alias}\``); break;
+          case 'count_distinct': selectParts.push(`toFloat64(uniqExact(${rule.field})) AS \`${alias}\``); break;
           case 'sum': selectParts.push(`sum(${rule.field}) AS \`${alias}\``); break;
           case 'avg': selectParts.push(`avg(${rule.field}) AS \`${alias}\``); break;
           case 'min': selectParts.push(`min(${rule.field}) AS \`${alias}\``); break;
