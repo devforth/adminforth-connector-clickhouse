@@ -654,15 +654,15 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     }
 
     async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
-      const columnsWithPlaceholders = Object.keys(newValues).map((col) => {
+      const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => {
         //@ts-ignore
-        return `${col} = {${col}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
+        return `${col} = {v${i}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
       });
 
       await this.client.command(
         { 
           query: `ALTER TABLE ${this.dbName}.${resource.table} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${this.getPrimaryKey(resource)} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
-          query_params: { ...newValues, recordId },
+          query_params: { ...Object.fromEntries(Object.values(newValues).map((value, i) => [`v${i}`, value])), recordId },
       }
       );
     }
