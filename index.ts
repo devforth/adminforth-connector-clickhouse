@@ -158,7 +158,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           field._underlineType = baseType;
           field._baseTypeDebug = baseType;
           field.required = row.notnull == 1;
-          field.primaryKey = row.is_in_primary_key == 1;
+          // no field.primaryKey: values of a ClickHouse primary key repeat, the resource config must name a unique column
           field.default = row.dflt_value;
           (fieldTypes as any)[row.name] = field
         });
@@ -684,6 +684,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     }
 
     async deleteMany({ resource, recordIds }: { resource: AdminForthResource; recordIds: string[] }): Promise<number> {
+        this.assertCompositePrimaryKeySupported(resource);
       const pkColumn = resource.dataSourceColumns.find((col) => col.primaryKey);
       if (!pkColumn || !recordIds || recordIds.length === 0) {
          return 0;
