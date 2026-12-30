@@ -5,13 +5,38 @@ import { createClient } from '@clickhouse/client'
 
 import { AdminForthDataTypes, AdminForthFilterOperators, AdminForthSortDirections } from 'adminforth';
 import { afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
+import type { SqlDialect } from 'adminforth';
 
 dayjs.extend(utc);
 
 const PLACEHOLDER_RE = /\$\?/g;
 
+// a value typed as Decimal(P, S) of the column would be cut to S digits, so the rest of the 76 digits goes to decimals
+const strictValueType = (type: string) => {
+  const decimal = type.match(/^(?:Nullable\()?Decimal\((\d+), *(\d+)\)\)?$/);
+  return decimal ? `Decimal(76, ${Math.max(+decimal[2], 76 - Math.max(+decimal[1] - +decimal[2], 38))})` : type;
+};
+
+// LIKE of ClickHouse has no ESCAPE clause, a backslash always escapes
+const strictLike = (operator: string) => (field: string, pattern: () => string, _text: () => string, column: any) =>
+  column._underlineType.startsWith('Array(')
+    ? `arrayExists(item -> toString(item) ${operator} ${pattern()}, ${field})`
+    : `toString(${field}) ${operator} ${pattern()}`;
+
+const strictDialect: SqlDialect = {
+  placeholder: (index, column: any, role) => `{p${index}:${{ value: strictValueType(column._underlineType), text: 'String', items: 'Array(String)' }[role]}}`,
+  quoteIdentifier: (name) => `\`${name.replace(/[\\`]/g, '\\$&')}\``,
+  like: strictLike('LIKE'),
+  ilike: strictLike('ILIKE'),
+  containsAny: (field, items, column: any, bind) => column._underlineType.startsWith('Array(')
+    ? `hasAny(${field}, CAST(${bind(items.map(String))} AS ${column._underlineType}))`
+    : `hasAny(JSONExtractArrayRaw(ifNull(${field}, '')), ${bind(items.map((item) => JSON.stringify(item)))})`,
+  savesNullAsText: (column: any) => /^(Nullable\()?(Fixed)?String/.test(column._underlineType),
+};
+
 class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
-  
+  supportsStrictFilters = true;
+
   dbName: string = '';
   url: string = '';
   client: any;
@@ -452,6 +477,10 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       where: string,
       params: any,
     } {
+      if (this.strictFilters) {
+        const { sql, params } = this.compileSqlFilter(filters, resource, strictDialect);
+        return { where: `WHERE ${sql}`, params: Object.fromEntries(params.map((value, index) => [`p${index}`, value])) };
+      }
       if (filters.subFilters.length === 0) {
         return {
           where: '',
@@ -528,6 +557,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         query,
         format: 'JSONEachRow',
         query_params: params,
+        // an alias can have the name of a column, conditions need the column
+        clickhouse_settings: this.strictFilters ? { prefer_column_name_to_alias: 1 } : {},
       });
 
       const rows = await result.json();
@@ -575,6 +606,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         query: q,
         format: 'JSONEachRow',
         query_params: d,
+        // the list selects `toString(price) as price` for decimals, conditions need the column
+        clickhouse_settings: this.strictFilters ? { prefer_column_name_to_alias: 1 } : {},
       });
 
       const rows = await stmt.json();
