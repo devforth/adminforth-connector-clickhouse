@@ -11,6 +11,8 @@ dayjs.extend(utc);
 
 const PLACEHOLDER_RE = /\$\?/g;
 
+const quote = (name: string) => '`' + name.replace(/[\\`]/g, '\\$&') + '`';
+
 // a value typed as Decimal(P, S) of the column would be cut to S digits, so the rest of the 76 digits goes to decimals
 const strictValueType = (type: string) => {
   const decimal = type.match(/^(?:Nullable\()?Decimal\((\d+), *(\d+)\)\)?$/);
@@ -25,7 +27,7 @@ const strictLike = (operator: string) => (field: string, pattern: () => string, 
 
 const strictDialect: SqlDialect = {
   placeholder: (index, column: any, role) => `{p${index}:${{ value: strictValueType(column._underlineType), text: 'String', items: 'Array(String)' }[role]}}`,
-  quoteIdentifier: (name) => `\`${name.replace(/[\\`]/g, '\\$&')}\``,
+  quoteIdentifier: quote,
   like: strictLike('LIKE'),
   ilike: strictLike('ILIKE'),
   containsAny: (field, items, column: any, bind) => column._underlineType.startsWith('Array(')
@@ -61,6 +63,14 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       // }
     });
   }
+
+  // Quoted names of the configured tables, filled in discoverFields. The configured name may have a database: 'otherdb.items'
+  private quotedTables: Record<string, string> = {};
+
+  private quoteTable(table: string): string {
+    return this.quotedTables[table] ?? `${quote(this.dbName)}.${quote(table)}`;
+  }
+
   async getAllTables(): Promise<Array<string>> {
     const res = await this.client.query({
         query: `
@@ -95,14 +105,14 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     let sampleRow: any = {};
     if (orderByField) {
       const sampleRes = await this.client.query({
-        query: `SELECT * FROM ${this.dbName}.${tableName} ORDER BY ${orderByField} DESC LIMIT 1`,
+        query: `SELECT * FROM ${this.quoteTable(tableName)} ORDER BY ${orderByField} DESC LIMIT 1`,
         format: 'JSON',
       });
       const sampleJson = await sampleRes.json();
       sampleRow = sampleJson.data?.[0] ?? {};
     } else {
       const sampleRes = await this.client.query({
-        query: `SELECT * FROM ${this.dbName}.${tableName} LIMIT 1`,
+        query: `SELECT * FROM ${this.quoteTable(tableName)} LIMIT 1`,
         format: 'JSON',
       });
       const sampleJson = await sampleRes.json();
@@ -140,10 +150,17 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         let rows: any;
         try {
           const q = await this.client.query({
-            query: `SELECT * FROM system.columns WHERE table = '${tableName}' and database = '${this.dbName}'`,
+            query: `SELECT * FROM system.columns WHERE (database = {database:String} AND table = {table:String}) OR concat(database, '.', table) = {table:String}`,
+            query_params: { database: this.dbName, table: tableName },
             format: 'JSONEachRow',
           });
           rows = await q.json();
+          // a table of the own database can have a dot in its name too
+          const { database, table } = rows.find((row: any) => row.table === tableName) ?? rows[0] ?? {};
+          rows = rows.filter((row: any) => row.database === database && row.table === table);
+          if (rows.length) {
+            this.quotedTables[tableName] = `${quote(database)}.${quote(table)}`;
+          }
         } catch (e) {
           afLogger.error(` 🛑Error connecting to ClickHouse data source '${resource.dataSource}': ${e}`);
           //@ts-ignore
@@ -309,11 +326,11 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           const left = (filter as IAdminForthSingleFilter).field;
           const right = (filter as IAdminForthSingleFilter).rightField;
           const operator = this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap];
-          return `${left} ${operator} ${right}`;
+          return `${quote(left!)} ${operator} ${quote(right!)}`;
         }
         // filter is a Single filter
-        let field = (filter as IAdminForthSingleFilter).field;
-        const column = resource.dataSourceColumns.find((col) => col.name == field);
+        const column = resource.dataSourceColumns.find((col) => col.name == (filter as IAdminForthSingleFilter).field);
+        let field = quote((filter as IAdminForthSingleFilter).field!);
         let placeholder = `{f$?:${(column as any)?._underlineType}}`;
         let operator = this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap];
 
@@ -505,11 +522,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       groupBy?: IGroupByRule | IGroupByRule[];
     }): Promise <Array<{ group?: string, [key: string]: any }>> {
 
-      const tableName = `${this.dbName}.${resource.table}`;
+      const tableName = this.quoteTable(resource.table);
 
       const selectParts: string[] = [];
       const groupExprs: string[] = [];
       const groupByRules = this.normalizeGroupByRules(groupBy);
+      let settings = '';
 
       for (const [index, groupByRule] of groupByRules.entries()) {
         let groupExpr: string;
@@ -517,17 +535,22 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         const g = groupByRule as IGroupByDateTrunc;
         const tz = g.timezone ?? 'UTC';
 
-        const field = /\bDate\b/.test(resource.dataSourceColumns.find((c) => c.name === g.field)?._underlineType as string) ? g.field : `toTimeZone(${g.field}, '${tz}')`;
+        const type = resource.dataSourceColumns.find((c) => c.name === g.field)?._underlineType as string;
+        const field = /\bDate(32)?\b/.test(type) ? quote(g.field) : `toTimeZone(${quote(g.field)}, '${tz}')`;
+        if (/\bDate32\b/.test(type)) {
+          // without it dates before 1970 wrap around to 2114
+          settings = 'SETTINGS enable_extended_results_for_datetime_functions = 1';
+        }
 
         switch (g.truncation) {
-          case 'day': groupExpr = `toDate(toStartOfDay(${field}))`; break;
-          case 'month': groupExpr = `toDate(toStartOfMonth(${field}))`; break;
-          case 'week': groupExpr = `toDate(toStartOfWeek(${field}))`; break;
-          case 'year': groupExpr = `toDate(toStartOfYear(${field}))`; break;
+          case 'day': groupExpr = `toDate32(toStartOfDay(${field}))`; break;
+          case 'month': groupExpr = `toDate32(toStartOfMonth(${field}))`; break;
+          case 'week': groupExpr = `toDate32(toStartOfWeek(${field}))`; break;
+          case 'year': groupExpr = `toDate32(toStartOfYear(${field}))`; break;
         }
       } else {
         const g = groupByRule as IGroupByField;
-        groupExpr = `${g.field}`;
+        groupExpr = quote(g.field);
       }
         groupExprs.push(groupExpr);
         selectParts.push(`${groupExpr} AS \`${this.getGroupByResultAlias(groupByRule, index, groupByRules.length)}\``);
@@ -536,12 +559,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       for (const [alias, rule] of Object.entries(aggregations)) {
         switch (rule.operation) {
           case 'count': selectParts.push(`toFloat64(count()) AS \`${alias}\``); break;
-          case 'count_distinct': selectParts.push(`toFloat64(uniqExact(${rule.field})) AS \`${alias}\``); break;
-          case 'sum': selectParts.push(`sum(${rule.field}) AS \`${alias}\``); break;
-          case 'avg': selectParts.push(`avg(${rule.field}) AS \`${alias}\``); break;
-          case 'min': selectParts.push(`min(${rule.field}) AS \`${alias}\``); break;
-          case 'max': selectParts.push(`max(${rule.field}) AS \`${alias}\``); break;
-          case 'median': selectParts.push(`quantile(0.5)(${rule.field}) AS \`${alias}\``); break;
+          case 'count_distinct': selectParts.push(`toFloat64(uniqExact(${quote(rule.field!)})) AS \`${alias}\``); break;
+          case 'sum': selectParts.push(`sum(${quote(rule.field!)}) AS \`${alias}\``); break;
+          case 'avg': selectParts.push(`avg(${quote(rule.field!)}) AS \`${alias}\``); break;
+          case 'min': selectParts.push(`min(${quote(rule.field!)}) AS \`${alias}\``); break;
+          case 'max': selectParts.push(`max(${quote(rule.field!)}) AS \`${alias}\``); break;
+          case 'median': selectParts.push(`quantile(0.5)(${quote(rule.field!)}) AS \`${alias}\``); break;
         }
       }
 
@@ -550,7 +573,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       let query = `SELECT ${selectParts.join(', ')} FROM ${tableName} ${where}`;
 
       if (groupExprs.length) {
-        query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC`;
+        query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC ${settings}`;
       }
 
       const result = await this.client.query({
@@ -580,9 +603,9 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const selectedColumns = (columns ?? resource.dataSourceColumns).map((col) => {
         // for decimal cast to string
         if (col.type == AdminForthDataTypes.DECIMAL) {
-          return `toString(${col.name}) as ${col.name}`
+          return `toString(${quote(col.name)}) as ${quote(col.name)}`
         }
-        return col.name;
+        return quote(col.name);
       }).join(', ');
       const tableName = resource.table;
 
@@ -592,10 +615,10 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         throw new Error(`Invalid sort field: ${sort.find(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))?.field}`);
       }
 
-      const orderBy = sort.length ? `ORDER BY ${sort.map((s) => `${s.field} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
+      const orderBy = sort.length ? `ORDER BY ${sort.map((s) => `${quote(s.field)} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
       
 
-      const q = `SELECT ${selectedColumns} FROM ${tableName} ${where} ${orderBy} LIMIT {limit:Int} OFFSET {offset:Int}`;
+      const q = `SELECT ${selectedColumns} FROM ${this.quoteTable(tableName)} ${where} ${orderBy} LIMIT {limit:Int} OFFSET {offset:Int}`;
       const d = {
         ...params,
         limit,
@@ -642,12 +665,13 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const { where, params } = this.whereClause(resource, normalizedFilters);
 
       const countQ = await this.client.query({
-        query: `SELECT COUNT(*) as count FROM ${tableName} ${where}`,
-        format: 'JSONEachRow',
+        // no alias: a column can have its name, and conditions would find the alias
+        query: `SELECT COUNT(*) FROM ${this.quoteTable(tableName)} ${where}`,
+        format: 'JSONCompactEachRow',
         query_params: params,
       });
       const countResp = await countQ.json()
-      return +countResp[0]['count'];
+      return +countResp[0][0];
     }
 
     async getMinMaxForColumnsWithOriginalTypes({ resource, columns }: { resource: AdminForthResource, columns: AdminForthResourceColumn[] }): Promise<{ [key: string]: { min: any, max: any } }> {
@@ -655,13 +679,13 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const result: any = {};
       await Promise.all(columns.map(async (col) => {
         const stmt = await this.client.query({
-          query: `SELECT MIN(${col.name}) as min, MAX(${col.name}) as max FROM ${tableName}`,
-          format: 'JSONEachRow',
+          query: `SELECT MIN(${quote(col.name)}), MAX(${quote(col.name)}) FROM ${this.quoteTable(tableName)}`,
+          format: 'JSONCompactEachRow',
         });
         const rows = await stmt.json();
         (result as any)[col.name] = {
-          min: rows[0].min,
-          max: rows[0].max,
+          min: rows[0][0],
+          max: rows[0][1],
         };
 
       }))
@@ -679,8 +703,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
 
       await this.client.insert({
         database: this.dbName,
-        table: tableName,
-        columns: columns,
+        table: this.quoteTable(tableName),
+        columns: columns.map(quote),
         values: [Object.values(record)],
       });
       return '';
@@ -689,12 +713,12 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
       const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => {
         //@ts-ignore
-        return `${col} = {v${i}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
+        return `${quote(col)} = {v${i}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
       });
 
       await this.client.command(
         { 
-          query: `ALTER TABLE ${this.dbName}.${resource.table} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${this.getPrimaryKey(resource)} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
+          query: `ALTER TABLE ${this.quoteTable(resource.table)} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${quote(this.getPrimaryKey(resource))} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
           query_params: { ...Object.fromEntries(Object.values(newValues).map((value, i) => [`v${i}`, value])), recordId },
       }
       );
@@ -704,9 +728,9 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const pkColumn = resource.dataSourceColumns.find((col) => col.primaryKey);
       const res = await this.client.command(
         { 
-          query: `ALTER TABLE ${this.dbName}.${resource.table} DELETE WHERE ${
+          query: `ALTER TABLE ${this.quoteTable(resource.table)} DELETE WHERE ${
             //@ts-ignore
-            pkColumn.name
+            quote(pkColumn.name)
             //@ts-ignore
           } = {recordId:${pkColumn._underlineType}}`, 
           query_params: { recordId },
@@ -722,11 +746,15 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       if (!pkColumn || !recordIds || recordIds.length === 0) {
          return 0;
        }
+      // each id is a field of the request, ClickHouse takes at most 1000 of them (http_max_fields)
+      if (recordIds.length > 900) {
+        return await this.deleteMany({ resource, recordIds: recordIds.slice(0, 900) }) + await this.deleteMany({ resource, recordIds: recordIds.slice(900) });
+      }
       const paramNames = recordIds.map((_, idx) => `id${idx}`);
-      const conditions = paramNames.map((name) => `${pkColumn.name} = {${name}:${pkColumn._underlineType}}`).join(' OR ');
+      const conditions = paramNames.map((name) => `${quote(pkColumn.name)} = {${name}:${pkColumn._underlineType}}`).join(' OR ');
       const queryParams = paramNames.reduce((acc, name, idx) => {acc[name] = recordIds[idx]; return acc;}, {} as Record<string, any>);
       await this.client.command({
-        query: `ALTER TABLE ${this.dbName}.${resource.table} DELETE WHERE ${conditions}`,
+        query: `ALTER TABLE ${this.quoteTable(resource.table)} DELETE WHERE ${conditions}`,
         query_params: queryParams,
       });
       return recordIds.length;
