@@ -13,6 +13,37 @@ const PLACEHOLDER_RE = /\$\?/g;
 
 const quote = (name: string) => '`' + name.replace(/[\\`]/g, '\\$&') + '`';
 
+// ClickHouse cuts a whole number out of the range of an integer type to another one without an error, and refuses text in lists of integers
+const integerParam = (value: any, type: string): any => {
+  const [, unsigned, bits] = /^(?:Array\(|Nullable\(|LowCardinality\()*(U?)Int(\d+)/.exec(type) ?? [];
+  if (bits && Array.isArray(value)) {
+    return value.map((item) => integerParam(item, type));
+  }
+  if (!bits || !(Number.isInteger(value) || typeof value === 'bigint' || (typeof value === 'string' && /^[+-]?\d+$/.test(value)))) {
+    return value;
+  }
+  // a JS number past 2^53 goes with the digits which the user sees, BigInt has others
+  const integer = BigInt(typeof value === 'number' && Math.abs(value) < 1e21 ? String(value) : value);
+  if (BigInt[unsigned ? 'asUintN' : 'asIntN'](+bits, integer) !== integer) {
+    throw new Error(`Value ${String(value).slice(0, 50)} cannot be parsed as ${type}`);
+  }
+  return integer;
+};
+
+// A filter compares a number which the column can not hold, 300 in Int8 or 2.5, as it is: that is not an error
+const comparedType = (value: any, type: string) => {
+  const isFraction = [value].flat().some((item) => typeof item === 'number' && !/^-?\d+$/.test(String(item)));
+  const types = ['Int256', 'Float64'].map((wide) => type?.replace(/U?Int\d+/, wide));
+  return (isFraction ? types.slice(1) : [type, ...types]).find((candidate) => {
+    try {
+      integerParam(value, candidate);
+      return true;
+    } catch {
+      return false;
+    }
+  })!;
+};
+
 // a value typed as Decimal(P, S) of the column would be cut to S digits, so the rest of the 76 digits goes to decimals
 const strictValueType = (type: string) => {
   const decimal = type.match(/^(?:Nullable\()?Decimal\((\d+), *(\d+)\)\)?$/);
@@ -25,16 +56,19 @@ const strictLike = (operator: string) => (field: string, pattern: () => string, 
     ? `arrayExists(item -> toString(item) ${operator} ${pattern()}, ${field})`
     : `toString(${field}) ${operator} ${pattern()}`;
 
-const strictDialect: SqlDialect = {
-  placeholder: (index, column: any, role) => `{p${index}:${{ value: strictValueType(column._underlineType), text: 'String', items: 'Array(String)' }[role]}}`,
+// a cast to Nullable gives NULL for a wrong item, and the filter would find records with an empty item
+const itemsType = (type: string) => type.replace(/Nullable\(((?:[^()]|\([^()]*\))*)\)/, '$1').replace(/[\\']/g, '\\$&');
+
+const strictDialect = (values: any[]): SqlDialect => ({
+  placeholder: (index, column: any, role) => `{p${index}:${{ value: comparedType(values[index], strictValueType(column._underlineType)), text: 'String', items: 'Array(String)' }[role]}}`,
   quoteIdentifier: quote,
   like: strictLike('LIKE'),
   ilike: strictLike('ILIKE'),
   containsAny: (field, items, column: any, bind) => column._underlineType.startsWith('Array(')
-    ? `hasAny(${field}, CAST(${bind(items.map(String))} AS ${column._underlineType}))`
+    ? `hasAny(${field}, accurateCast(${bind(items.map(String))}, '${itemsType(comparedType(items, column._underlineType))}'))`
     : `hasAny(JSONExtractArrayRaw(ifNull(${field}, '')), ${bind(items.map((item) => JSON.stringify(item)))})`,
   savesNullAsText: (column: any) => /^(Nullable\()?(Fixed)?String/.test(column._underlineType),
-};
+});
 
 class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
   supportsStrictFilters = true;
@@ -42,13 +76,47 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
   dbName: string = '';
   url: string = '';
   client: any;
-  
+
+  private alters: Record<string, { last: Promise<any>; waiting: number; isSlow?: boolean }> = {};
+
+  // Of many ALTERs sent at the same moment the server skips some and still reports them as done, so those of one table go one after another.
+  // Only the last one waits until all of them are visible. A change of a large table can take minutes, so after 3 seconds nothing waits for this table any more
+  private alter(table: string, command: { query: string; query_params: Record<string, any> }): Promise<any> {
+    const alters = (this.alters[table] ??= { last: Promise.resolve(), waiting: 0 });
+    const send = (clickhouse_settings: Record<string, any>) => this.client.command({ ...command, clickhouse_settings });
+    alters.waiting++;
+    const run = alters.last.then(async () => {
+      if (--alters.waiting || alters.isSlow) {
+        return send({});
+      }
+      try {
+        return await send({ mutations_sync: '1', max_execution_time: 3 });
+      } catch (e: any) {
+        // the last one: the profile of the database user does not allow these settings, and nothing was changed
+        // UNFINISHED is also the answer to a change which failed, the server goes on only with those it calls asynchronous
+        if (!['TIMEOUT_EXCEEDED', 'SETTING_CONSTRAINT_VIOLATION'].includes(e.type) && !(e.type === 'UNFINISHED' && e.message.includes('asynchronously'))) {
+          throw e;
+        }
+        alters.isSlow = true;
+        return e.type !== 'SETTING_CONSTRAINT_VIOLATION' || send({});
+      }
+    });
+    alters.last = run.catch(() => {});
+    return run;
+  }
+
   async setupClient(url: string): Promise<void> {
     this.dbName = new URL(url).pathname.replace('/', '');
     this.url = url;
+    const clientUrl = new URL(url.replace('clickhouse://', 'http://'));
+    const secure = clientUrl.searchParams.get('secure');
+    clientUrl.searchParams.delete('secure');
+    if (secure !== null && !['false', '0'].includes(secure)) {
+      clientUrl.protocol = 'https:';
+    }
     // create connection here
     this.client = createClient({
-      url: url.replace('clickhouse://', 'http://'),
+      url: clientUrl,
       clickhouse_settings: {
         // Allows to insert serialized JS Dates (such as '2023-12-06T10:54:48.000Z')
         date_time_input_format: 'best_effort',
@@ -202,6 +270,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           field.required = row.notnull == 1;
           // no field.primaryKey: values of a ClickHouse primary key repeat, the resource config must name a unique column
           field.default = row.dflt_value;
+          field._defaultExpression = row.default_kind === 'DEFAULT' ? row.default_expression : undefined;
           (fieldTypes as any)[row.name] = field
         });
         return fieldTypes;
@@ -262,7 +331,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           || (field._underlineType as string).startsWith('Nullable(String)')
           || (field._underlineType as string).startsWith('Nullable(FixedString)')) {
           // ClickHouse DateTime has no offset in the literal, so keep ISO instants in UTC.
-          const iso = dayjs.utc(value).format('YYYY-MM-DDTHH:mm:ss');
+          const iso = dayjs.utc(value).format(/^DateTime64\([3-9]/.test(field._underlineType as string) ? 'YYYY-MM-DDTHH:mm:ss.SSS' : 'YYYY-MM-DDTHH:mm:ss');
           return iso;
         }
       } else if (field.type == AdminForthDataTypes.BOOLEAN) {
@@ -331,7 +400,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         // filter is a Single filter
         const column = resource.dataSourceColumns.find((col) => col.name == (filter as IAdminForthSingleFilter).field);
         let field = quote((filter as IAdminForthSingleFilter).field!);
-        let placeholder = `{f$?:${(column as any)?._underlineType}}`;
+        const valueType = comparedType((filter as IAdminForthSingleFilter).value, (column as any)?._underlineType);
+        let placeholder = `{f$?:${valueType}}`;
         let operator = this.OperatorsMap[(filter.operator as any) as keyof typeof this.OperatorsMap];
 
         // Handle IS_EMPTY and IS_NOT_EMPTY operators
@@ -367,7 +437,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
             throw new Error(`Unable to determine item type for array field '${(column as any)?.name}' with type '${(column as any)?._underlineType}'`);
           }
 
-          placeholder = `{f$?:Array(${itemType})}`;
+          placeholder = `{f$?:${comparedType((filter as IAdminForthSingleFilter).value, `Array(${itemType})`)}}`;
           const arrayField = this.isNullableType((column as any)?._underlineType) ? `assumeNotNull(${field})` : field;
           const hasAnyExpression = `hasAny(${arrayField}, ${placeholder})`;
 
@@ -392,7 +462,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           field = `toString(${field})`;
         }
         if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
-          placeholder = `(${((filter as IAdminForthSingleFilter).value as any[]).map((_,  j) => `{p$?:${(column as any)?._underlineType}}`).join(', ')})`;
+          placeholder = `(${((filter as IAdminForthSingleFilter).value as any[]).map((_,  j) => `{p$?:${valueType}}`).join(', ')})`;
         } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
           operator = 'IS';
           placeholder = 'NULL';
@@ -436,6 +506,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         }
         // filter is a Single filter
         const column = resource.dataSourceColumns.find((col) => col.name == (filter as IAdminForthSingleFilter).field);
+        const value = (filter as IAdminForthSingleFilter).value;
+        const param = integerParam(value, comparedType(value, (column as any)?._underlineType));
         
         // Handle IS_EMPTY and IS_NOT_EMPTY operators - no params needed
         if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
@@ -444,9 +516,9 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           return [{ 'f': `%${filter.value}%` }];
         } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
           if (column?.isArray?.enabled && this.isArrayType((column as any)?._underlineType)) {
-            return [{ 'f': filter.value }];
+            return [{ 'f': param }];
           }
-          return [{ 'p': filter.value }];
+          return [{ 'p': param }];
         } else if (filter.operator == AdminForthFilterOperators.EQ && filter.value === null) {
           // there is no param for IS NULL filter
           return [];
@@ -454,7 +526,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
           // there is no param for IS NOT NULL filter
           return [];
         } else {
-          return [{ 'f': (filter as IAdminForthSingleFilter).value }];
+          return [{ 'f': param }];
         }
       }
 
@@ -495,7 +567,9 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       params: any,
     } {
       if (this.strictFilters) {
-        const { sql, params } = this.compileSqlFilter(filters, resource, strictDialect);
+        // the type of a placeholder depends on its value, and the first call gives the values
+        const { params } = this.compileSqlFilter(filters, resource, strictDialect([]));
+        const { sql } = this.compileSqlFilter(filters, resource, strictDialect(params));
         return { where: `WHERE ${sql}`, params: Object.fromEntries(params.map((value, index) => [`p${index}`, value])) };
       }
       if (filters.subFilters.length === 0) {
@@ -527,7 +601,6 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const selectParts: string[] = [];
       const groupExprs: string[] = [];
       const groupByRules = this.normalizeGroupByRules(groupBy);
-      let settings = '';
 
       for (const [index, groupByRule] of groupByRules.entries()) {
         let groupExpr: string;
@@ -536,17 +609,15 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
         const tz = g.timezone ?? 'UTC';
 
         const type = resource.dataSourceColumns.find((c) => c.name === g.field)?._underlineType as string;
-        const field = /\bDate(32)?\b/.test(type) ? quote(g.field) : `toTimeZone(${quote(g.field)}, '${tz}')`;
-        if (/\bDate32\b/.test(type)) {
-          // without it dates before 1970 wrap around to 2114
-          settings = 'SETTINGS enable_extended_results_for_datetime_functions = 1';
-        }
+        // Date and DateTime can not hold the start of the week, month or year of their first days
+        const field = `toDate32(${/\bDate(32)?\b/.test(type) ? quote(g.field) : `toTimeZone(${quote(g.field)}, '${tz}')`})`;
 
+        // not toStartOfMonth() and the like: they turn dates before 1970 into 2114, and not every database user may change the setting against it
         switch (g.truncation) {
-          case 'day': groupExpr = `toDate32(toStartOfDay(${field}))`; break;
-          case 'month': groupExpr = `toDate32(toStartOfMonth(${field}))`; break;
-          case 'week': groupExpr = `toDate32(toStartOfWeek(${field}))`; break;
-          case 'year': groupExpr = `toDate32(toStartOfYear(${field}))`; break;
+          case 'day': groupExpr = field; break;
+          case 'month': groupExpr = `makeDate32(toYear(${field}), toMonth(${field}), 1)`; break;
+          case 'week': groupExpr = `${field} - toDayOfWeek(${field}) % 7`; break;
+          case 'year': groupExpr = `makeDate32(toYear(${field}), 1, 1)`; break;
         }
       } else {
         const g = groupByRule as IGroupByField;
@@ -573,7 +644,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       let query = `SELECT ${selectParts.join(', ')} FROM ${tableName} ${where}`;
 
       if (groupExprs.length) {
-        query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC ${settings}`;
+        query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC`;
       }
 
       const result = await this.client.query({
@@ -618,7 +689,7 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       const orderBy = sort.length ? `ORDER BY ${sort.map((s) => `${quote(s.field)} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
       
 
-      const q = `SELECT ${selectedColumns} FROM ${this.quoteTable(tableName)} ${where} ${orderBy} LIMIT {limit:Int} OFFSET {offset:Int}`;
+      const q = `SELECT ${selectedColumns} FROM ${this.quoteTable(tableName)} ${where} ${orderBy} LIMIT {limit:UInt64} OFFSET {offset:UInt64}`;
       const d = {
         ...params,
         limit,
@@ -693,47 +764,79 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
     }
     async createRecordOriginalValues({ resource, record }: { resource: AdminForthResource, record: any }): Promise<string> {
       const tableName = resource.table;
-      const columns = Object.keys(record);
+      const pkColumn = resource.dataSourceColumns.find((col) => col.primaryKey) as any;
+      if (pkColumn?._defaultExpression && record[pkColumn.name] == null) {
+        // ClickHouse does not return a key made by a default such as generateUUIDv4(), so the default runs before the insert
+        const res = await this.client.query({ query: `SELECT toString(CAST(${pkColumn._defaultExpression} AS ${pkColumn._underlineType})) AS id`, format: 'JSONEachRow' }).catch(() => null);
+        const rows = await res?.json();
+        if (rows?.length) {
+          record[pkColumn.name] = rows[0].id;
+        }
+      }
+      // ClickHouse saves null in an Enum column as 0, which has no name, and can not read the table then
+      const columns = Object.keys(record).filter((name) => record[name] != null || !/^Enum/.test((resource.dataSourceColumns.find((col) => col.name === name) as any)?._underlineType));
 
       const knownColumns = new Set(resource.dataSourceColumns.map((col: AdminForthResourceColumn) => col.name));
       const unknownColumn = columns.find((colName) => !knownColumns.has(colName));
       if (unknownColumn) {
           throw new Error(`Invalid column name: ${unknownColumn}`);
       }
+      resource.dataSourceColumns.forEach((col: any) => integerParam(record[col.name], col._underlineType)); // refuses numbers out of range
 
       await this.client.insert({
         database: this.dbName,
         table: this.quoteTable(tableName),
         columns: columns.map(quote),
-        values: [Object.values(record)],
+        values: [columns.map((name) => record[name])],
+      }).catch((e: any) => {
+        // the parser quotes the rest of the row, and the message needs only the name of the column
+        const column = resource.dataSourceColumns.find(({ name }: any) => e.message.includes(`(while reading the value of key ${name})`)) as any;
+        const message = column ? `Value cannot be parsed as ${column._underlineType}. Field ${column.name}` : e.message.split(/ before: |"/)[0];
+        throw Object.assign(new Error(message), { code: e.code, cause: e });
       });
       return '';
     }
 
-    async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
-      const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => {
-        //@ts-ignore
-        return `${quote(col)} = {v${i}:${resource.dataSourceColumns.find((c) => c.name == col)._underlineType}}`
-      });
+    // A time key arrives as the ISO text of getFieldValue, which is another moment when Node.js does not run in UTC
+    private timeKey(resource: AdminForthResource, id: any): any {
+      const column = resource.dataSourceColumns.find((col) => col.primaryKey) as any;
+      if (column?.type !== AdminForthDataTypes.DATETIME || this.isStringLikeType(column._underlineType) || typeof id !== 'string' || !id.endsWith('Z')) {
+        return id;
+      }
+      return column._underlineType.includes('Int') || dayjs(id).utcOffset() === 0 ? this.setFieldValue(column, id) : id;
+    }
 
-      await this.client.command(
+    private keyToDatabase(resource: AdminForthResource, id: any): any {
+      return integerParam(this.timeKey(resource, id), (resource.dataSourceColumns.find((col) => col.primaryKey) as any)._underlineType);
+    }
+
+    async getRecordByPrimaryKeyWithOriginalTypes(resource: AdminForthResource, id: string): Promise<any> {
+      return super.getRecordByPrimaryKeyWithOriginalTypes(resource, this.timeKey(resource, id));
+    }
+
+    async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
+      const typeOf = (col: string) => resource.dataSourceColumns.find((c) => c.name == col)!._underlineType as string;
+      const primaryKey = this.getPrimaryKey(resource);
+      const columnsWithPlaceholders = Object.keys(newValues).map((col, i) => `${quote(col)} = {v${i}:${typeOf(col)}}`);
+
+      await this.alter(resource.table,
         { 
-          query: `ALTER TABLE ${this.quoteTable(resource.table)} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${quote(this.getPrimaryKey(resource))} = {recordId:${(resource.dataSourceColumns.find((c) => c.primaryKey) as any)?._underlineType}}`, 
-          query_params: { ...Object.fromEntries(Object.values(newValues).map((value, i) => [`v${i}`, value])), recordId },
+          query: `ALTER TABLE ${this.quoteTable(resource.table)} UPDATE ${columnsWithPlaceholders.join(', ')} WHERE ${quote(primaryKey)} = {recordId:${typeOf(primaryKey)}}`, 
+          query_params: { ...Object.fromEntries(Object.entries(newValues).map(([col, value], i) => [`v${i}`, integerParam(value, typeOf(col))])), recordId: this.keyToDatabase(resource, recordId) },
       }
       );
     }
 
     async deleteRecord({ resource, recordId }: { resource: AdminForthResource, recordId: any }): Promise<boolean> {
       const pkColumn = resource.dataSourceColumns.find((col) => col.primaryKey);
-      const res = await this.client.command(
+      const res = await this.alter(resource.table,
         { 
           query: `ALTER TABLE ${this.quoteTable(resource.table)} DELETE WHERE ${
             //@ts-ignore
             quote(pkColumn.name)
             //@ts-ignore
           } = {recordId:${pkColumn._underlineType}}`, 
-          query_params: { recordId },
+          query_params: { recordId: this.keyToDatabase(resource, recordId) },
         }
       );
       // todo test what is in res
@@ -752,8 +855,8 @@ class ClickhouseConnector extends AdminForthBaseConnector implements IAdminForth
       }
       const paramNames = recordIds.map((_, idx) => `id${idx}`);
       const conditions = paramNames.map((name) => `${quote(pkColumn.name)} = {${name}:${pkColumn._underlineType}}`).join(' OR ');
-      const queryParams = paramNames.reduce((acc, name, idx) => {acc[name] = recordIds[idx]; return acc;}, {} as Record<string, any>);
-      await this.client.command({
+      const queryParams = paramNames.reduce((acc, name, idx) => {acc[name] = this.keyToDatabase(resource, recordIds[idx]); return acc;}, {} as Record<string, any>);
+      await this.alter(resource.table, {
         query: `ALTER TABLE ${this.quoteTable(resource.table)} DELETE WHERE ${conditions}`,
         query_params: queryParams,
       });
